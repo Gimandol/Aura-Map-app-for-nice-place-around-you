@@ -1,0 +1,90 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: users
+    // Fields: uid, displayName, photoURL, email, preferences, createdAt
+    //
+    // Collection: places
+    // Fields: name, description, category, lat, lng, address, artistNote, photoUrl, creatorId, creatorName, likesCount, createdAt, isAiGenerated
+    //
+    // Collection: places/{placeId}/likes
+    // Fields: userId, placeId, createdAt
+    //
+    // Collection: places/{placeId}/comments
+    // Fields: userId, userName, userPhoto, placeId, text, createdAt
+    //
+    // Collection: users/{userId}/activity
+    // Fields: userId, type, placeId, query, timestamp
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && 
+        (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' || 
+         (request.auth.token.email == "dc05136@naver.com" && request.auth.token.email_verified == true));
+    }
+
+    function isValidPlace(data) {
+      return data.name is string && data.name.size() > 0 && data.name.size() < 100 &&
+             data.lat is number && data.lng is number &&
+             data.category in ['cafe', 'architecture', 'shop'] &&
+             (!('description' in data) || (data.description is string && data.description.size() < 2000)) &&
+             (!('artistNote' in data) || (data.artistNote is string && data.artistNote.size() < 1000));
+    }
+
+    function isValidComment(data) {
+      return data.text is string && data.text.size() > 0 && data.text.size() < 500 &&
+             data.userId == request.auth.uid;
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isOwner(userId) || isAdmin();
+      
+      match /activity/{activityId} {
+        allow read, write: if isOwner(userId) || isAdmin();
+      }
+    }
+
+    match /places/{placeId} {
+      allow read: if true; // Publicly readable for discovery
+      allow create: if isAuthenticated() && isValidPlace(request.resource.data) && 
+                      (request.resource.data.creatorId == request.auth.uid || isAdmin());
+      allow update: if isAuthenticated() && 
+                      (isAdmin() || 
+                       (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likesCount']) && 
+                        math.abs(request.resource.data.likesCount - resource.data.likesCount) == 1));
+      allow delete: if isAdmin() || (isAuthenticated() && resource.data.creatorId == request.auth.uid);
+
+      match /likes/{userId} {
+        allow read: if true;
+        allow write: if isOwner(userId) || isAdmin();
+      }
+
+      match /comments/{commentId} {
+        allow read: if true;
+        allow create: if isAuthenticated() && isValidComment(request.resource.data) || isAdmin();
+        allow delete: if isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      }
+    }
+  }
+}

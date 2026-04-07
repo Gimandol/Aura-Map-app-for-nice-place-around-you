@@ -1,0 +1,5 @@
+{
+  "name": "Aura: The Artist's Map",
+  "description": "A curated guide for artists and designers to find aesthetically inspiring spaces, architecture, and cafes nearby.",
+  "requestFramePermissions": ["geolocation", "camera"]
+}

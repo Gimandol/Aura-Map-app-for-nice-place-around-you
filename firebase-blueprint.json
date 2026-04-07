@@ -1,0 +1,99 @@
+{
+  "entities": {
+    "User": {
+      "title": "User Profile",
+      "description": "Stores user preferences and metadata for personalization.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "displayName": { "type": "string" },
+        "photoURL": { "type": "string" },
+        "email": { "type": "string" },
+        "preferences": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email"]
+    },
+    "Place": {
+      "title": "Aesthetic Place",
+      "description": "A design-inspiring location added by AI or users.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "category": { "type": "string", "enum": ["cafe", "architecture", "shop"] },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "address": { "type": "string" },
+        "artistNote": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "creatorId": { "type": "string" },
+        "creatorName": { "type": "string" },
+        "likesCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "isAiGenerated": { "type": "boolean" }
+      },
+      "required": ["name", "lat", "lng", "category"]
+    },
+    "Like": {
+      "title": "Place Like",
+      "description": "Represents a user liking a place.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "placeId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "placeId"]
+    },
+    "Comment": {
+      "title": "Place Comment",
+      "description": "A comment left by a user on a place.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "userPhoto": { "type": "string" },
+        "placeId": { "type": "string" },
+        "text": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "placeId", "text"]
+    },
+    "UserActivity": {
+      "title": "User Activity",
+      "description": "Logs user actions for personalization (visits, searches).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "type": { "type": "string", "enum": ["visit", "search", "view"] },
+        "placeId": { "type": "string" },
+        "query": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "type", "timestamp"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "User profiles"
+    },
+    "/places/{placeId}": {
+      "schema": "Place",
+      "description": "Curated and user-added places"
+    },
+    "/places/{placeId}/likes/{userId}": {
+      "schema": "Like",
+      "description": "Likes for a specific place"
+    },
+    "/places/{placeId}/comments/{commentId}": {
+      "schema": "Comment",
+      "description": "Comments for a specific place"
+    },
+    "/users/{userId}/activity/{activityId}": {
+      "schema": "UserActivity",
+      "description": "User activity logs for personalization"
+    }
+  }
+}
