@@ -40,11 +40,11 @@ service cloud.firestore {
     }
 
     function isValidPlace(data) {
-      return data.name is string && data.name.size() > 0 && data.name.size() < 100 &&
+      return data.name is string && data.name.size() > 0 && data.name.size() < 120 &&
              data.lat is number && data.lng is number &&
-             data.category in ['cafe', 'architecture', 'shop'] &&
-             (!('description' in data) || (data.description is string && data.description.size() < 2000)) &&
-             (!('artistNote' in data) || (data.artistNote is string && data.artistNote.size() < 1000));
+             data.category in ['cafe', 'architecture', 'shop', 'gallery', 'studio', 'park', 'library', 'hotel', 'restaurant', 'landmark'] &&
+             (!('description' in data) || (data.description is string && data.description.size() < 3000)) &&
+             (!('artistNote' in data) || (data.artistNote is string && data.artistNote.size() < 1500));
     }
 
     function isValidComment(data) {

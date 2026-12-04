@@ -3,215 +3,257 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { MapContainer, TileLayer, Marker, Popup, useMap } from 'react-leaflet';
+import { MapContainer, TileLayer, Marker, Circle, useMap, useMapEvents } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { 
-  Map as MapIcon, 
-  Settings, 
-  Compass, 
-  Coffee, 
-  Building2, 
-  ShoppingBag, 
-  ChevronRight, 
+import {
+  Map as MapIcon,
+  Settings,
+  Compass,
+  ChevronRight,
   X,
-  Globe,
   Info,
   Navigation,
   Camera,
   Plus,
-  Heart,
-  MessageCircle,
   User as UserIcon,
   Sparkles,
-  Palette,
-  PenTool,
-  Trees,
-  Library as LibraryIcon,
-  Hotel,
-  Utensils,
+  Menu,
+  ListFilter,
+  RefreshCw,
   MapPin,
-  Menu
 } from 'lucide-react';
 import Markdown from 'react-markdown';
-import { 
-  Radar, 
-  RadarChart, 
-  PolarGrid, 
-  PolarAngleAxis, 
-  ResponsiveContainer 
-} from 'recharts';
-import { Language, translations, Translation, Place } from './types';
-import { fetchAestheticPlaces, fetchPersonalizedRecommendations } from './services/geminiService';
-import { cn, calculateDistance, formatDistance } from './lib/utils';
+import {
+  Language,
+  translations,
+  Place,
+  PlaceCategory,
+  PLACE_CATEGORIES,
+} from './types';
+import {
+  fetchAestheticPlaces,
+  fetchPersonalizedRecommendations,
+  MissingApiKeyError,
+} from './services/geminiService';
+import { cn, calculateDistance, mergeUniquePlaces, sanitizeFirestoreId } from './lib/utils';
 import { auth, db, loginWithGoogle, logout } from './lib/firebase';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { 
-  collection, 
-  addDoc, 
-  query, 
-  where, 
-  onSnapshot, 
-  orderBy, 
-  limit, 
-  updateDoc, 
-  doc, 
+import {
+  collection,
+  addDoc,
+  query,
+  onSnapshot,
+  orderBy,
+  limit,
+  updateDoc,
+  doc,
   increment,
   setDoc,
   serverTimestamp,
-  getDocFromCache,
-  getDocFromServer,
-  getDocs
+  getDoc,
+  getDocs,
 } from 'firebase/firestore';
 import { ARViewfinder } from './components/ARViewfinder';
 import { AddPlaceModal } from './components/AddPlaceModal';
+import { CATEGORY_COLOR_MAP, CATEGORY_SVG_MAP, PlaceCategoryIcon } from './components/PlaceIcon';
+import { PlaceDetailSheet } from './components/PlaceDetailSheet';
+import { PlacesListDrawer } from './components/PlacesListDrawer';
+import { SettingsDrawer } from './components/SettingsDrawer';
 
-// Fix Leaflet icon issue
-// @ts-ignore
-delete L.Icon.Default.prototype._getIconUrl;
-L.Icon.Default.mergeOptions({
-  iconRetinaUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon-2x.png',
-  iconUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon.png',
-  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png',
-});
-
-// Helper to validate coordinates
 const isValidCoords = (coords: any): coords is [number, number] => {
-  return Array.isArray(coords) && 
-         coords.length === 2 && 
-         typeof coords[0] === 'number' && 
-         typeof coords[1] === 'number' && 
-         !isNaN(coords[0]) && 
-         !isNaN(coords[1]);
+  return (
+    Array.isArray(coords) &&
+    coords.length === 2 &&
+    typeof coords[0] === 'number' &&
+    typeof coords[1] === 'number' &&
+    Number.isFinite(coords[0]) &&
+    Number.isFinite(coords[1])
+  );
 };
 
-// Custom Marker Component to handle view changes
-function MapViewHandler({ center, selectedPlace, onMoveEnd }: { center: [number, number] | null, selectedPlace: Place | null, onMoveEnd: (lat: number, lng: number) => void }) {
+// Pre-cached Leaflet DivIcons per (category, selected) so markers never re-allocate DOM templates unnecessarily
+const markerIconCache = new Map<string, L.DivIcon>();
+
+function getCategoryMarkerIcon(category: PlaceCategory, isSelected: boolean): L.DivIcon {
+  const key = `${category}:${isSelected ? '1' : '0'}`;
+  const cached = markerIconCache.get(key);
+  if (cached) return cached;
+
+  const svg = CATEGORY_SVG_MAP[category] || CATEGORY_SVG_MAP.landmark;
+  const bgColor = isSelected ? '#e65100' : CATEGORY_COLOR_MAP[category] || '#1a1a1a';
+  const icon = L.divIcon({
+    className: 'custom-marker',
+    iconSize: [36, 36],
+    iconAnchor: [18, 18],
+    html: `<div style="background-color:${bgColor};" class="w-9 h-9 text-white ${
+      isSelected
+        ? 'scale-125 ring-4 ring-brand-accent/40'
+        : 'hover:scale-110'
+    } rounded-full flex items-center justify-center shadow-lg border-2 border-white transition-transform">${svg}</div>`,
+  });
+
+  markerIconCache.set(key, icon);
+  return icon;
+}
+
+const currentLocationIcon = L.divIcon({
+  className: 'current-location-marker',
+  iconSize: [18, 18],
+  iconAnchor: [9, 9],
+  html: `<div class="w-4 h-4 bg-brand-accent rounded-full border-2 border-white shadow-lg animate-pulse"></div>`,
+});
+
+const pickedLocationIcon = L.divIcon({
+  className: 'picked-location-marker',
+  iconSize: [28, 28],
+  iconAnchor: [14, 28],
+  html: `<div class="w-7 h-7 bg-brand-accent text-white rounded-full border-2 border-white shadow-xl flex items-center justify-center">📍</div>`,
+});
+
+function MapController({
+  flyTarget,
+  selectedPlace,
+  isPickingLocation,
+  onMoveEnd,
+  onPickLocation,
+}: {
+  flyTarget: { coords: [number, number]; seq: number } | null;
+  selectedPlace: Place | null;
+  isPickingLocation: boolean;
+  onMoveEnd: (lat: number, lng: number) => void;
+  onPickLocation: (coords: [number, number]) => void;
+}) {
   const map = useMap();
-  
-  useEffect(() => {
-    if (isValidCoords(center)) {
-      map.flyTo(center, 15, {
-        duration: 1.5,
-        easeLinearity: 0.25
-      });
-    }
-  }, [center, map]);
 
   useEffect(() => {
-    if (selectedPlace && !isNaN(selectedPlace.lat) && !isNaN(selectedPlace.lng)) {
-      map.flyTo([selectedPlace.lat, selectedPlace.lng], 17, {
-        duration: 1.2,
-        easeLinearity: 0.25
+    if (flyTarget && isValidCoords(flyTarget.coords)) {
+      map.flyTo(flyTarget.coords, 15, { duration: 1.1, easeLinearity: 0.25 });
+    }
+  }, [flyTarget, map]);
+
+  useEffect(() => {
+    if (selectedPlace && Number.isFinite(selectedPlace.lat) && Number.isFinite(selectedPlace.lng)) {
+      map.flyTo([selectedPlace.lat, selectedPlace.lng], Math.max(map.getZoom(), 16), {
+        duration: 0.9,
+        easeLinearity: 0.25,
       });
     }
-  }, [selectedPlace, map]);
+  }, [selectedPlace?.id, map]);
 
-  // Fix for map size issues on initial load
   useEffect(() => {
-    const timer = setTimeout(() => {
-      map.invalidateSize();
-    }, 500);
+    const timer = setTimeout(() => map.invalidateSize(), 300);
     return () => clearTimeout(timer);
   }, [map]);
 
-  // Track map movement
-  useEffect(() => {
-    const handleMoveEnd = () => {
-      const center = map.getCenter();
-      onMoveEnd(center.lat, center.lng);
-    };
-    map.on('moveend', handleMoveEnd);
-    return () => {
-      map.off('moveend', handleMoveEnd);
-    };
-  }, [map, onMoveEnd]);
+  useMapEvents({
+    moveend: () => {
+      const c = map.getCenter();
+      onMoveEnd(c.lat, c.lng);
+    },
+    click: (e) => {
+      if (isPickingLocation) {
+        onPickLocation([e.latlng.lat, e.latlng.lng]);
+      }
+    },
+  });
 
   return null;
 }
 
-function AuraVisualization({ scores, name }: { scores: NonNullable<Place['auraScores']>, name: string }) {
-  const data = [
-    { subject: 'MINIMALISM', A: scores.minimalism, fullMark: 100 },
-    { subject: 'WARMTH', A: scores.warmth, fullMark: 100 },
-    { subject: 'INDUSTRIAL', A: scores.industrial, fullMark: 100 },
-    { subject: 'NATURE', A: scores.nature, fullMark: 100 },
-    { subject: 'VIBRANCY', A: scores.vibrancy, fullMark: 100 },
-  ];
-
-  return (
-    <div className="w-full aspect-square relative bg-brand-white border border-brand-black/5 rounded-[2.5rem] overflow-hidden flex flex-col items-center justify-center p-2">
-      <div className="absolute inset-0 opacity-[0.05] pointer-events-none" 
-           style={{ backgroundImage: 'radial-gradient(#000 0.5px, transparent 0.5px)', backgroundSize: '12px 12px' }} />
-      
-      <div className="w-full h-full relative z-10">
-        <ResponsiveContainer width="100%" height="100%">
-          <RadarChart cx="50%" cy="50%" outerRadius="55%" data={data}>
-            <PolarGrid stroke="#1a1a1a10" />
-            <PolarAngleAxis 
-              dataKey="subject" 
-              tick={{ fill: '#1a1a1a40', fontSize: 8, fontWeight: 700, letterSpacing: '0.1em', fontFamily: 'JetBrains Mono' }} 
-            />
-            <Radar
-              name={name}
-              dataKey="A"
-              stroke="#e65100"
-              fill="#e65100"
-              fillOpacity={0.2}
-            />
-          </RadarChart>
-        </ResponsiveContainer>
-      </div>
-
-      <div className="absolute bottom-6 left-0 right-0 text-center z-20">
-        <div className="text-[8px] font-mono font-bold text-brand-black/30 uppercase tracking-[0.3em] mb-1">Atmospheric Analysis</div>
-        <div className="text-brand-black text-xs font-display font-semibold tracking-tight uppercase opacity-80 truncate px-6">{name}</div>
-      </div>
-    </div>
-  );
-}
-
 export default function App() {
-  const [lang, setLang] = useState<Language | null>(null);
+  const [lang, setLang] = useState<Language | null>(() => {
+    const saved = localStorage.getItem('aura-lang') as Language | null;
+    return saved && translations[saved] ? saved : null;
+  });
+  const [searchRadius, setSearchRadius] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('aura-radius'));
+    return Number.isFinite(saved) && saved >= 0.5 && saved <= 10 ? saved : 1.5;
+  });
+  const [distanceUnit, setDistanceUnit] = useState<'km' | 'min'>(() => {
+    const saved = localStorage.getItem('aura-unit');
+    return saved === 'min' ? 'min' : 'km';
+  });
+
   const [showSettings, setShowSettings] = useState(false);
+  const [showListDrawer, setShowListDrawer] = useState(false);
   const [location, setLocation] = useState<[number, number] | null>(null);
+  const [flyTarget, setFlyTarget] = useState<{ coords: [number, number]; seq: number } | null>(
+    null
+  );
+  const [lastSearchedCenter, setLastSearchedCenter] = useState<[number, number] | null>(null);
   const [places, setPlaces] = useState<Place[]>([]);
   const [loading, setLoading] = useState(false);
-  const [selectedPlace, setSelectedPlace] = useState<Place | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null);
+  const [selectedCategory, setSelectedCategory] = useState<PlaceCategory | 'all'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [toast, setToast] = useState<{ message: string; type: 'error' | 'info' } | null>(null);
   const [mapCenter, setMapCenter] = useState<[number, number] | null>(null);
   const [showSearchButton, setShowSearchButton] = useState(false);
-  
-  // New Features State
+
   const [user, setUser] = useState<User | null>(null);
   const [showAR, setShowAR] = useState(false);
   const [showAddPlace, setShowAddPlace] = useState(false);
+  const [isPickingLocation, setIsPickingLocation] = useState(false);
+  const [pickedLocation, setPickedLocation] = useState<[number, number] | null>(null);
   const [comments, setComments] = useState<any[]>([]);
   const [newComment, setNewComment] = useState('');
+  const [likedIds, setLikedIds] = useState<Set<string>>(new Set());
   const [showPersonalized, setShowPersonalized] = useState(false);
   const [persona, setPersona] = useState('');
   const [personaLoading, setPersonaLoading] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
-  const [distanceUnit, setDistanceUnit] = useState<'km' | 'min'>('km');
-  const [searchRadius, setSearchRadius] = useState(1); // Default 1km
-  const [imageErrors, setImageErrors] = useState<Record<string, boolean>>({});
 
-  const t = lang ? translations[lang] : translations.en;
+  const initialDiscoveryDoneRef = useRef(false);
+  const t = lang ? translations[lang] : translations.ko;
+
+  const showNotice = useCallback((message: string, type: 'error' | 'info' = 'info') => {
+    setToast({ message, type });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 5000);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  const selectedPlace = useMemo(
+    () => places.find((p) => p.id === selectedPlaceId) || null,
+    [places, selectedPlaceId]
+  );
+
+  const filteredPlaces = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return places.filter((p) => {
+      if (selectedCategory !== 'all' && p.category !== selectedCategory) return false;
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        (p.address || '').toLowerCase().includes(q) ||
+        (p.description || '').toLowerCase().includes(q) ||
+        (p.artistNote || '').toLowerCase().includes(q)
+      );
+    });
+  }, [places, selectedCategory, searchQuery]);
 
   // Auth Listener
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (u) => {
       setUser(u);
       if (u) {
-        setDoc(doc(db, 'users', u.uid), {
-          uid: u.uid,
-          displayName: u.displayName,
-          photoURL: u.photoURL,
-          email: u.email,
-          lastLogin: serverTimestamp()
-        }, { merge: true });
+        setDoc(
+          doc(db, 'users', u.uid),
+          {
+            uid: u.uid,
+            displayName: u.displayName,
+            photoURL: u.photoURL,
+            email: u.email,
+            lastLogin: serverTimestamp(),
+          },
+          { merge: true }
+        ).catch((err) => console.warn('User profile sync skipped:', err));
       }
     });
     return () => unsubscribe();
@@ -219,138 +261,254 @@ export default function App() {
 
   // Fetch Community Places
   useEffect(() => {
-    const q = query(collection(db, 'places'), orderBy('createdAt', 'desc'), limit(50));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const communityPlaces = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      })) as Place[];
-      
-      setPlaces(prev => {
-        const existingIds = new Set(prev.map(p => p.id));
-        const newPlaces = communityPlaces.filter(p => !existingIds.has(p.id));
-        return [...prev, ...newPlaces];
-      });
-    });
+    const q = query(collection(db, 'places'), orderBy('createdAt', 'desc'), limit(60));
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const communityPlaces = snapshot.docs.map((d) => ({
+          id: d.id,
+          isPersisted: true,
+          ...(d.data() as Omit<Place, 'id'>),
+        }));
+        setPlaces((prev) => mergeUniquePlaces(communityPlaces, prev));
+      },
+      (err) => {
+        console.warn('Firestore community places unavailable:', err);
+      }
+    );
     return () => unsubscribe();
   }, []);
 
-  // Fetch Comments
+  // Fetch Comments for Selected Place
   useEffect(() => {
-    if (!selectedPlace) {
+    if (!selectedPlaceId) {
       setComments([]);
       return;
     }
-    const q = query(
-      collection(db, `places/${selectedPlace.id}/comments`), 
-      orderBy('createdAt', 'desc'), 
-      limit(20)
-    );
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      setComments(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
-    });
-    return () => unsubscribe();
-  }, [selectedPlace]);
-
-  // Get user location
-  useEffect(() => {
-    if (navigator.geolocation) {
-      navigator.geolocation.getCurrentPosition(
-        (position) => {
-          setLocation([
-            position.coords.latitude || 37.5665, 
-            position.coords.longitude || 126.9780
-          ]);
-        },
-        (err) => {
-          console.error(err);
-          setError("위치 정보를 가져올 수 없습니다. 브라우저 설정을 확인해주세요.");
-          // Fallback to a default location (e.g., Seoul)
-          setLocation([37.5665, 126.9780]);
-        }
+    const safeDocId = sanitizeFirestoreId(selectedPlaceId);
+    try {
+      const q = query(
+        collection(db, 'places', safeDocId, 'comments'),
+        orderBy('createdAt', 'desc'),
+        limit(30)
       );
-    }
-  }, []);
-
-  // Track Activity for Personalization
-  const logActivity = useCallback(async (type: string, placeId?: string, queryText?: string) => {
-    if (!user) return;
-    try {
-      await addDoc(collection(db, `users/${user.uid}/activity`), {
-        userId: user.uid,
-        type,
-        placeId: placeId || null,
-        query: queryText || null,
-        timestamp: serverTimestamp()
-      });
+      const unsubscribe = onSnapshot(
+        q,
+        (snapshot) => {
+          setComments(snapshot.docs.map((d) => ({ id: d.id, ...d.data() })));
+        },
+        () => setComments([])
+      );
+      return () => unsubscribe();
     } catch (err) {
-      console.error("Activity log error:", err);
+      console.warn('Comments listener skipped:', err);
+      setComments([]);
     }
-  }, [user]);
+  }, [selectedPlaceId]);
 
-  const discoverPlaces = useCallback(async (customLocation?: [number, number]) => {
-    const targetLocation = customLocation || location;
-    if (!targetLocation || !lang) return;
-    setLoading(true);
-    setShowSearchButton(false);
-    try {
-      const results = await fetchAestheticPlaces(targetLocation[0], targetLocation[1], lang, searchRadius);
-      setPlaces(prev => {
-        const existingIds = new Set(prev.map(p => p.id));
-        const newPlaces = results.filter(p => !existingIds.has(p.id));
-        return [...prev, ...newPlaces];
-      });
-      logActivity('search', undefined, `${targetLocation[0]},${targetLocation[1]}`);
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  }, [location, lang, logActivity]);
-
-  const handleMapMoveEnd = useCallback((lat: number, lng: number) => {
-    if (isNaN(lat) || isNaN(lng)) return;
-    
-    setMapCenter([lat, lng]);
-    // Only show search button if we've moved significantly from the current location or previous search
-    if (isValidCoords(location)) {
-      const dist = Math.sqrt(Math.pow(lat - location[0], 2) + Math.pow(lng - location[1], 2));
-      if (dist > 0.005) { // Roughly 500m
-        setShowSearchButton(true);
-      }
-    }
-  }, [location]);
-
+  // Geolocation on mount
   useEffect(() => {
-    if (location && lang && places.length === 0) {
-      discoverPlaces();
-    }
-  }, [location, lang, discoverPlaces, places.length]);
-
-  const handleShowPersonalized = async () => {
-    if (!user || !lang) {
-      loginWithGoogle();
+    if (!navigator.geolocation) {
+      setLocation([37.5665, 126.978]);
       return;
     }
-    setShowPersonalized(true);
-    setPersonaLoading(true);
-    try {
-      const activityRef = collection(db, `users/${user.uid}/activity`);
-      const q = query(activityRef, orderBy('timestamp', 'desc'), limit(20));
-      const snapshot = await getDocs(q);
-      const activities = snapshot.docs.map(doc => doc.data());
-      
-      if (activities.length === 0) {
-        setPersona("Start exploring to get personalized recommendations!");
-      } else {
-        const result = await fetchPersonalizedRecommendations(activities, lang);
-        setPersona(result);
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const coords: [number, number] = [
+          position.coords.latitude || 37.5665,
+          position.coords.longitude || 126.978,
+        ];
+        setLocation(coords);
+        setMapCenter(coords);
+      },
+      (err) => {
+        console.warn('Geolocation fallback:', err);
+        showNotice(t.errorLocation, 'info');
+        const fallback: [number, number] = [37.5665, 126.978];
+        setLocation(fallback);
+        setMapCenter(fallback);
+      },
+      { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
+    );
+  }, []);
+
+  const logActivity = useCallback(
+    async (type: string, place?: Place, queryText?: string) => {
+      if (!user) return;
+      try {
+        await addDoc(collection(db, `users/${user.uid}/activity`), {
+          userId: user.uid,
+          type,
+          placeId: place?.id || null,
+          placeName: place?.name || null,
+          query: queryText || null,
+          timestamp: serverTimestamp(),
+        });
+      } catch (err) {
+        console.warn('Activity log error:', err);
       }
+    },
+    [user]
+  );
+
+  const discoverPlaces = useCallback(
+    async (customLocation?: [number, number], forceRefresh = false) => {
+      const targetLocation = customLocation || mapCenter || location;
+      if (!targetLocation || !lang) return;
+      setLoading(true);
+      setShowSearchButton(false);
+      setLastSearchedCenter(targetLocation);
+
+      try {
+        const results = await fetchAestheticPlaces(
+          targetLocation[0],
+          targetLocation[1],
+          lang,
+          searchRadius,
+          { forceRefresh }
+        );
+        if (results.length === 0) {
+          showNotice(t.noResults, 'info');
+        } else {
+          setPlaces((prev) => mergeUniquePlaces(prev, results));
+        }
+        logActivity('search', undefined, `${targetLocation[0].toFixed(4)},${targetLocation[1].toFixed(4)}`);
+      } catch (err: any) {
+        if (err instanceof MissingApiKeyError || err?.message === 'MISSING_API_KEY') {
+          showNotice(t.apiKeyMissing, 'error');
+        } else {
+          console.error('Discover places error:', err);
+          showNotice('공간 탐색 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.', 'error');
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [location, mapCenter, lang, searchRadius, logActivity, showNotice, t.noResults, t.apiKeyMissing]
+  );
+
+  // Trigger initial discovery once location + language are ready
+  useEffect(() => {
+    if (location && lang && !initialDiscoveryDoneRef.current) {
+      initialDiscoveryDoneRef.current = true;
+      discoverPlaces(location);
+    }
+  }, [location, lang, discoverPlaces]);
+
+  const handleMapMoveEnd = useCallback(
+    (lat: number, lng: number) => {
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+      setMapCenter([lat, lng]);
+      const ref = lastSearchedCenter || location;
+      if (isValidCoords(ref)) {
+        const movedMeters = calculateDistance(lat, lng, ref[0], ref[1]);
+        if (movedMeters > Math.max(350, searchRadius * 400)) {
+          setShowSearchButton(true);
+        }
+      }
+    },
+    [lastSearchedCenter, location, searchRadius]
+  );
+
+  const handleRecenter = useCallback(() => {
+    if (!navigator.geolocation) {
+      if (location) setFlyTarget({ coords: location, seq: Date.now() });
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const coords: [number, number] = [pos.coords.latitude, pos.coords.longitude];
+        if (isValidCoords(coords)) {
+          setLocation(coords);
+          setFlyTarget({ coords, seq: Date.now() });
+        }
+      },
+      () => {
+        if (location) setFlyTarget({ coords: location, seq: Date.now() });
+      },
+      { timeout: 6000 }
+    );
+  }, [location]);
+
+  // Ensure an AI-generated place exists in Firestore before attaching likes/comments
+  const ensurePlacePersisted = async (place: Place) => {
+    if (!user) return;
+    const safeDocId = sanitizeFirestoreId(place.id);
+    const placeRef = doc(db, 'places', safeDocId);
+    const snap = await getDoc(placeRef);
+    if (!snap.exists()) {
+      await setDoc(placeRef, {
+        name: place.name,
+        description: place.description || '',
+        category: place.category,
+        lat: place.lat,
+        lng: place.lng,
+        address: place.address || '',
+        artistNote: place.artistNote || '',
+        sources: place.sources || [],
+        naverMapUrl: place.naverMapUrl || null,
+        kakaoMapUrl: place.kakaoMapUrl || null,
+        auraScores: place.auraScores || null,
+        creatorId: user.uid,
+        creatorName: user.displayName || 'Aura Explorer',
+        likesCount: place.likesCount || 0,
+        isAiGenerated: Boolean(place.isAiGenerated),
+        createdAt: serverTimestamp(),
+      });
+    }
+  };
+
+  const handleLike = async (place: Place) => {
+    if (!user) {
+      // Optimistic local bookmark/like when logged out + prompt
+      if (likedIds.has(place.id)) return;
+      setLikedIds((prev) => new Set(prev).add(place.id));
+      setPlaces((prev) =>
+        prev.map((p) => (p.id === place.id ? { ...p, likesCount: (p.likesCount || 0) + 1 } : p))
+      );
+      return;
+    }
+
+    if (likedIds.has(place.id)) return;
+    setLikedIds((prev) => new Set(prev).add(place.id));
+    setPlaces((prev) =>
+      prev.map((p) => (p.id === place.id ? { ...p, likesCount: (p.likesCount || 0) + 1 } : p))
+    );
+
+    try {
+      const safeDocId = sanitizeFirestoreId(place.id);
+      await ensurePlacePersisted(place);
+      const likeRef = doc(db, 'places', safeDocId, 'likes', user.uid);
+      const likeDoc = await getDoc(likeRef);
+      if (!likeDoc.exists()) {
+        await setDoc(likeRef, { userId: user.uid, createdAt: serverTimestamp() });
+        await updateDoc(doc(db, 'places', safeDocId), { likesCount: increment(1) });
+      }
+      logActivity('like', place);
     } catch (err) {
-      console.error("Personalization error:", err);
-      setPersona("Could not generate recommendations at this time.");
-    } finally {
-      setPersonaLoading(false);
+      console.error('Like error:', err);
+    }
+  };
+
+  const handleComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !selectedPlace || !newComment.trim()) return;
+    const commentText = newComment.trim();
+    setNewComment('');
+    try {
+      const safeDocId = sanitizeFirestoreId(selectedPlace.id);
+      await ensurePlacePersisted(selectedPlace);
+      await addDoc(collection(db, 'places', safeDocId, 'comments'), {
+        userId: user.uid,
+        userName: user.displayName || '익명',
+        userPhoto: user.photoURL || '',
+        text: commentText,
+        createdAt: serverTimestamp(),
+      });
+      logActivity('comment', selectedPlace);
+    } catch (err) {
+      console.error('Comment error:', err);
+      showNotice('댓글 등록에 실패했습니다.', 'error');
     }
   };
 
@@ -358,50 +516,66 @@ export default function App() {
     if (!user) return;
     try {
       setLoading(true);
-      await addDoc(collection(db, 'places'), {
+      const docRef = await addDoc(collection(db, 'places'), {
         ...data,
         creatorId: user.uid,
-        creatorName: user.displayName,
-        createdAt: serverTimestamp()
+        creatorName: user.displayName || 'User',
+        createdAt: serverTimestamp(),
       });
+      const createdPlace: Place = {
+        ...data,
+        id: docRef.id,
+        creatorId: user.uid,
+        creatorName: user.displayName || 'User',
+        isPersisted: true,
+      };
+      setPlaces((prev) => mergeUniquePlaces([createdPlace], prev));
+      setSelectedPlaceId(docRef.id);
       setShowAddPlace(false);
+      setPickedLocation(null);
+      showNotice('새 공간이 등록되었습니다!', 'info');
     } catch (err) {
-      console.error("Add place error:", err);
-      setError("Failed to add place.");
+      console.error('Add place error:', err);
+      showNotice('장소 등록에 실패했습니다. 사진 크기나 권한을 확인해주세요.', 'error');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleLike = async (placeId: string) => {
-    if (!user) return;
+  const handleShowPersonalized = async () => {
+    if (!lang) return;
+    setShowPersonalized(true);
+    setPersonaLoading(true);
     try {
-      const likeRef = doc(db, `places/${placeId}/likes`, user.uid);
-      const likeDoc = await getDocFromServer(likeRef);
-      
-      if (!likeDoc.exists()) {
-        await setDoc(likeRef, { userId: user.uid, createdAt: serverTimestamp() });
-        await updateDoc(doc(db, 'places', placeId), { likesCount: increment(1) });
+      let activities: any[] = [];
+      if (user) {
+        const activityRef = collection(db, `users/${user.uid}/activity`);
+        const q = query(activityRef, orderBy('timestamp', 'desc'), limit(20));
+        const snapshot = await getDocs(q);
+        activities = snapshot.docs.map((d) => d.data());
       }
-    } catch (err) {
-      console.error("Like error:", err);
-    }
-  };
-
-  const handleComment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!user || !selectedPlace || !newComment.trim()) return;
-    try {
-      await addDoc(collection(db, `places/${selectedPlace.id}/comments`), {
-        userId: user.uid,
-        userName: user.displayName,
-        userPhoto: user.photoURL,
-        text: newComment,
-        createdAt: serverTimestamp()
-      });
-      setNewComment('');
-    } catch (err) {
-      console.error("Comment error:", err);
+      if (activities.length === 0 && places.length > 0) {
+        // Fallback to currently explored/liked places even without Firebase login!
+        activities = places.slice(0, 8).map((p) => ({
+          type: likedIds.has(p.id) ? 'liked' : 'viewed',
+          placeName: `${p.name} (${p.category})`,
+        }));
+      }
+      if (activities.length === 0) {
+        setPersona('먼저 주변 공간을 몇 곳 탐색하거나 좋아요를 눌러보세요!');
+      } else {
+        const result = await fetchPersonalizedRecommendations(activities, lang);
+        setPersona(result || '추천 결과를 생성하지 못했습니다.');
+      }
+    } catch (err: any) {
+      if (err instanceof MissingApiKeyError || err?.message === 'MISSING_API_KEY') {
+        setPersona(t.apiKeyMissing);
+      } else {
+        console.error('Personalization error:', err);
+        setPersona('현재 취향 분석을 불러올 수 없습니다.');
+      }
+    } finally {
+      setPersonaLoading(false);
     }
   };
 
@@ -410,56 +584,52 @@ export default function App() {
     localStorage.setItem('aura-lang', selected);
   };
 
-  // Load saved language
-  useEffect(() => {
-    const saved = localStorage.getItem('aura-lang') as Language;
-    if (saved && translations[saved]) {
-      setLang(saved);
-    }
-  }, []);
+  const handleRadiusChange = (r: number) => {
+    setSearchRadius(r);
+    localStorage.setItem('aura-radius', String(r));
+  };
 
-  const memoizedMarkers = React.useMemo(() => (
-    places
-      .filter(place => !isNaN(place.lat) && !isNaN(place.lng))
-      .map((place) => (
-        <Marker 
-          key={place.id} 
-          position={[place.lat, place.lng]}
-        icon={L.divIcon({
-          className: 'custom-marker',
-          html: `<div class="w-8 h-8 bg-brand-black text-brand-white rounded-full flex items-center justify-center shadow-2xl border-2 border-white transition-transform hover:scale-125 ${selectedPlace?.id === place.id ? 'scale-125 ring-4 ring-brand-accent' : ''}">
-            ${place.category === 'cafe' ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 8h1a4 4 0 1 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z"/><line x1="6" x2="6" y1="2" y2="4"/><line x1="10" x2="10" y1="2" y2="4"/><line x1="14" x2="14" y1="2" y2="4"/></svg>' : 
-              place.category === 'architecture' ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="2" width="16" height="20" rx="2"/><path d="M9 22v-4h6v4"/><path d="M8 6h.01"/><path d="M16 6h.01"/><path d="M8 10h.01"/><path d="M16 10h.01"/><path d="M8 14h.01"/><path d="M16 14h.01"/></svg>' : 
-              place.category === 'shop' ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>' :
-              place.category === 'gallery' ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>' :
-              place.category === 'studio' ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19 7-7 3 3-7 7-3-3z"/><path d="m18 13-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><path d="m2 2 5 5"/><path d="m9.5 9.5 5 5"/></svg>' :
-              place.category === 'park' ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0-4.4-3.6-8-8-8s-8 3.6-8 8q0 1.2.4 2.2a2.8 2.8 0 0 0 .1 2.8l3.5 6a2.4 2.4 0 0 0 4 0l3.5-6a2.8 2.8 0 0 0 .1-2.8q.4-1 .4-2.2Z"/><circle cx="12" cy="10" r="3"/></svg>' :
-              place.category === 'library' ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/></svg>' :
-              place.category === 'hotel' ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 22v-3a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v3"/><path d="M19 17V5a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v12"/><path d="M11 7h2"/><path d="M11 11h2"/><path d="M15 13H9"/></svg>' :
-              place.category === 'restaurant' ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2v0a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/></svg>' :
-              '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>'}
-          </div>`
-        })}
-        eventHandlers={{
-          click: () => setSelectedPlace(place),
-        }}
-      />
-    ))
-  ), [places, selectedPlace]);
+  const handleDistanceUnitChange = (u: 'km' | 'min') => {
+    setDistanceUnit(u);
+    localStorage.setItem('aura-unit', u);
+  };
+
+  const renderedMarkers = useMemo(
+    () =>
+      filteredPlaces
+        .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng))
+        .map((place) => (
+          <Marker
+            key={place.id}
+            position={[place.lat, place.lng]}
+            title={place.name}
+            icon={getCategoryMarkerIcon(place.category, selectedPlaceId === place.id)}
+            eventHandlers={{
+              click: () => {
+                setSelectedPlaceId(place.id);
+                logActivity('view', place);
+              },
+            }}
+          />
+        )),
+    [filteredPlaces, selectedPlaceId, logActivity]
+  );
 
   if (!lang) {
     return (
       <div className="fixed inset-0 bg-brand-white flex flex-col items-center justify-center p-6 text-brand-black z-50">
-        <motion.div 
+        <motion.div
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           className="text-center space-y-12 max-w-md w-full"
         >
-          <div className="space-y-4">
+          <div className="space-y-3">
             <h1 className="text-8xl font-display font-semibold tracking-tighter">Aura</h1>
-            <p className="text-[10px] font-mono uppercase tracking-[0.4em] text-gray-400">The Artist's Curated Guide</p>
+            <p className="text-xs font-sans tracking-wide text-gray-500">
+              내 주변의 감각적인 공간 탐색
+            </p>
           </div>
-          
+
           <div className="grid grid-cols-1 gap-4 w-full">
             {(['ko', 'en', 'ja'] as Language[]).map((l) => (
               <button
@@ -489,564 +659,403 @@ export default function App() {
         >
           <Compass className="w-10 h-10 text-brand-white animate-spin-slow" />
         </motion.div>
-        <p className="mt-8 text-sm font-display tracking-widest text-gray-400 uppercase">{t.loading}</p>
+        <p className="mt-8 text-sm font-display tracking-widest text-gray-400 uppercase">
+          {t.loading}
+        </p>
       </div>
     );
   }
 
   return (
-    <div className="relative h-screen w-full overflow-hidden bg-brand-white font-sans">
-      {/* Header */}
-      <header className="absolute top-0 left-0 right-0 z-40 p-6 sm:p-8 flex justify-between items-center pointer-events-none">
-        <div className="pointer-events-auto">
-          <h1 className="text-4xl sm:text-5xl font-display font-semibold tracking-tighter text-brand-black">Aura</h1>
-        </div>
-        
-        <div className="flex gap-3 pointer-events-auto">
-          {/* Desktop Navigation */}
-          <div className="hidden md:flex gap-3">
-            <button 
-              onClick={() => setShowAR(true)}
-              className="p-4 bg-white text-brand-black border border-brand-black/5 rounded-2xl hover:border-brand-black transition-all shadow-xl"
-              title={t.arView}
+    <div className="relative h-screen w-full overflow-hidden bg-brand-white font-sans select-none">
+      {/* Top Header + Category Filter Chips */}
+      <header className="absolute top-0 left-0 right-0 z-40 px-5 pt-5 pb-8 sm:px-7 sm:pt-6 space-y-3 pointer-events-none bg-gradient-to-b from-brand-white/85 via-brand-white/45 to-transparent">
+        <div className="flex justify-between items-center">
+          <div className="pointer-events-auto flex items-center gap-4">
+            <h1 className="text-3xl sm:text-4xl font-display font-semibold tracking-tighter text-brand-black drop-shadow-[0_1px_2px_rgba(255,255,255,0.9)]">
+              Aura
+            </h1>
+            <button
+              onClick={() => setShowListDrawer(true)}
+              className="flex items-center gap-1.5 text-brand-black/80 hover:text-brand-accent transition-colors py-1"
+              title={t.listView}
             >
-              <Camera className="w-5 h-5" />
-            </button>
-            <button 
-              onClick={() => user ? setShowAddPlace(true) : loginWithGoogle()}
-              className="p-4 bg-white text-brand-black border border-brand-black/5 rounded-2xl hover:border-brand-black transition-all shadow-xl"
-              title={t.addPlace}
-            >
-              <Plus className="w-5 h-5" />
-            </button>
-            <button 
-              onClick={() => {
-                if (navigator.geolocation) {
-                  navigator.geolocation.getCurrentPosition((pos) => {
-                    const newCoords: [number, number] = [pos.coords.latitude, pos.coords.longitude];
-                    if (isValidCoords(newCoords)) {
-                      setLocation(newCoords);
-                    }
-                  });
-                }
-              }}
-              className="p-4 bg-white text-brand-black border border-brand-black/5 rounded-2xl hover:border-brand-black transition-all shadow-xl"
-              title="Recenter"
-            >
-              <Navigation className="w-5 h-5" />
-            </button>
-            <button 
-              onClick={handleShowPersonalized}
-              className="p-4 bg-white text-brand-black border border-brand-black/5 rounded-2xl hover:border-brand-black transition-all shadow-xl"
-              title={t.personalized}
-            >
-              <Sparkles className="w-5 h-5 text-brand-accent" />
-            </button>
-            <button 
-              onClick={() => user ? setShowSettings(true) : loginWithGoogle()}
-              className="p-4 bg-brand-black text-brand-white rounded-2xl transition-all flex items-center gap-3 shadow-2xl"
-            >
-              {user ? (
-                <img src={user.photoURL || ''} alt="Profile" className="w-5 h-5 rounded-full" />
-              ) : (
-                <UserIcon className="w-5 h-5" />
-              )}
-              <span className="font-display font-medium text-xs tracking-wide">Account</span>
+              <ListFilter className="w-4 h-4" />
+              <span className="text-xs font-display font-semibold tracking-tight">{t.listView}</span>
+              <span className="text-[11px] font-mono font-bold text-brand-accent">
+                {filteredPlaces.length}
+              </span>
             </button>
           </div>
 
-          {/* Mobile Navigation Toggle */}
-          <div className="md:hidden">
-            <button 
-              onClick={() => setIsMenuOpen(!isMenuOpen)}
-              className="p-4 bg-brand-black text-brand-white rounded-2xl shadow-2xl flex items-center gap-2"
-            >
-              <Menu className="w-5 h-5" />
-              <span className="font-display font-medium text-xs tracking-wide">Menu</span>
-            </button>
+          <div className="flex items-center gap-1 pointer-events-auto">
+            {/* Desktop Bare Icon Actions */}
+            <div className="hidden md:flex items-center gap-4">
+              <button
+                onClick={() => setShowAR(true)}
+                className="p-1.5 text-brand-black/85 hover:text-brand-accent hover:scale-110 active:scale-95 transition-all drop-shadow-[0_1px_2px_rgba(255,255,255,0.95)]"
+                title={t.arView}
+              >
+                <Camera className="w-[22px] h-[22px] stroke-[1.8]" />
+              </button>
+              <button
+                onClick={() => (user ? setShowAddPlace(true) : loginWithGoogle())}
+                className="p-1.5 text-brand-black/85 hover:text-brand-accent hover:scale-110 active:scale-95 transition-all drop-shadow-[0_1px_2px_rgba(255,255,255,0.95)]"
+                title={t.addPlace}
+              >
+                <Plus className="w-[23px] h-[23px] stroke-[2]" />
+              </button>
+              <button
+                onClick={handleRecenter}
+                className="p-1.5 text-brand-black/85 hover:text-brand-accent hover:scale-110 active:scale-95 transition-all drop-shadow-[0_1px_2px_rgba(255,255,255,0.95)]"
+                title={t.recenter}
+              >
+                <Navigation className="w-[20px] h-[20px] stroke-[1.8]" />
+              </button>
+              <button
+                onClick={handleShowPersonalized}
+                className="p-1.5 text-brand-accent hover:scale-110 active:scale-95 transition-all drop-shadow-[0_1px_2px_rgba(255,255,255,0.95)]"
+                title={t.personalized}
+              >
+                <Sparkles className="w-[21px] h-[21px] stroke-[1.8]" />
+              </button>
+              <button
+                onClick={() => setShowSettings(true)}
+                className="p-1.5 text-brand-black/85 hover:text-brand-accent hover:scale-110 active:scale-95 transition-all drop-shadow-[0_1px_2px_rgba(255,255,255,0.95)]"
+                title={t.settings}
+              >
+                {user?.photoURL ? (
+                  <img
+                    src={user.photoURL}
+                    alt="Profile"
+                    className="w-6 h-6 rounded-full ring-2 ring-white shadow-sm"
+                  />
+                ) : (
+                  <Settings className="w-[22px] h-[22px] stroke-[1.8]" />
+                )}
+              </button>
+            </div>
+
+            {/* Mobile Bare Icon Controls */}
+            <div className="flex md:hidden items-center gap-3.5">
+              <button
+                onClick={handleRecenter}
+                className="p-1.5 text-brand-black/85 hover:text-brand-accent active:scale-95 transition-all drop-shadow-[0_1px_2px_rgba(255,255,255,0.95)]"
+                title={t.recenter}
+              >
+                <Navigation className="w-5 h-5 stroke-[1.9]" />
+              </button>
+              <button
+                onClick={() => setIsMenuOpen(!isMenuOpen)}
+                className="p-1.5 text-brand-black hover:text-brand-accent active:scale-95 transition-all drop-shadow-[0_1px_2px_rgba(255,255,255,0.95)]"
+                title="Menu"
+              >
+                {isMenuOpen ? (
+                  <X className="w-6 h-6 stroke-[2]" />
+                ) : (
+                  <Menu className="w-6 h-6 stroke-[2]" />
+                )}
+              </button>
+            </div>
           </div>
+        </div>
+
+        {/* Category Filter Strip */}
+        <div className="pointer-events-auto flex gap-2 overflow-x-auto no-scrollbar pb-1">
+          <button
+            onClick={() => setSelectedCategory('all')}
+            className={cn(
+              'px-3.5 py-2 rounded-full text-xs font-display font-semibold whitespace-nowrap transition-all shadow-sm border',
+              selectedCategory === 'all'
+                ? 'bg-brand-black text-brand-white border-brand-black'
+                : 'bg-white/90 backdrop-blur-md text-gray-700 border-brand-black/10 hover:border-brand-black'
+            )}
+          >
+            {t.allCategories}
+          </button>
+          {PLACE_CATEGORIES.map((cat) => (
+            <button
+              key={cat}
+              onClick={() => setSelectedCategory(selectedCategory === cat ? 'all' : cat)}
+              style={
+                selectedCategory === cat
+                  ? { backgroundColor: CATEGORY_COLOR_MAP[cat], borderColor: CATEGORY_COLOR_MAP[cat] }
+                  : undefined
+              }
+              className={cn(
+                'px-3.5 py-2 rounded-full text-xs font-display font-medium whitespace-nowrap transition-all shadow-sm border flex items-center gap-1.5',
+                selectedCategory === cat
+                  ? 'text-white'
+                  : 'bg-white/95 backdrop-blur-md text-gray-800 border-brand-black/10 hover:border-brand-black'
+              )}
+            >
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{
+                  backgroundColor: selectedCategory === cat ? '#ffffff' : CATEGORY_COLOR_MAP[cat],
+                }}
+              />
+              <PlaceCategoryIcon category={cat} className="w-3.5 h-3.5" />
+              <span>{t[cat]}</span>
+            </button>
+          ))}
         </div>
       </header>
 
-      {/* Mobile Menu Overlay */}
+      {/* Mobile Dropdown Menu — Clean Minimal List */}
       <AnimatePresence>
         {isMenuOpen && (
+          <motion.div
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            className="absolute top-16 right-5 z-40 md:hidden bg-brand-white/95 backdrop-blur-xl rounded-2xl shadow-xl border border-brand-black/10 py-2 px-1 flex flex-col min-w-[160px]"
+          >
+            <button
+              onClick={() => {
+                setShowAR(true);
+                setIsMenuOpen(false);
+              }}
+              className="px-4 py-2.5 text-brand-black hover:text-brand-accent flex items-center justify-between gap-3 text-xs font-display font-medium"
+            >
+              <span>{t.arView}</span>
+              <Camera className="w-4 h-4 stroke-[1.8]" />
+            </button>
+            <button
+              onClick={() => {
+                user ? setShowAddPlace(true) : loginWithGoogle();
+                setIsMenuOpen(false);
+              }}
+              className="px-4 py-2.5 text-brand-black hover:text-brand-accent flex items-center justify-between gap-3 text-xs font-display font-medium"
+            >
+              <span>{t.addPlace}</span>
+              <Plus className="w-4 h-4 stroke-[2]" />
+            </button>
+            <button
+              onClick={() => {
+                handleShowPersonalized();
+                setIsMenuOpen(false);
+              }}
+              className="px-4 py-2.5 text-brand-black hover:text-brand-accent flex items-center justify-between gap-3 text-xs font-display font-medium"
+            >
+              <span>{t.personalized}</span>
+              <Sparkles className="w-4 h-4 text-brand-accent stroke-[1.8]" />
+            </button>
+            <div className="my-1 h-px bg-brand-black/5 mx-3" />
+            <button
+              onClick={() => {
+                setShowSettings(true);
+                setIsMenuOpen(false);
+              }}
+              className="px-4 py-2.5 text-brand-black hover:text-brand-accent flex items-center justify-between gap-3 text-xs font-display font-semibold"
+            >
+              <span>{t.settings}</span>
+              {user?.photoURL ? (
+                <img src={user.photoURL} alt="Profile" className="w-4 h-4 rounded-full" />
+              ) : (
+                <Settings className="w-4 h-4 stroke-[1.8]" />
+              )}
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Pick-on-Map Banner */}
+      <AnimatePresence>
+        {isPickingLocation && (
           <motion.div
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -20 }}
-            className="absolute top-24 right-6 z-40 md:hidden flex flex-col gap-3 items-end"
+            className="fixed top-36 left-1/2 -translate-x-1/2 z-50 bg-brand-accent text-white px-6 py-3 rounded-full shadow-2xl flex items-center gap-3"
           >
-            <button 
-              onClick={() => { setShowAR(true); setIsMenuOpen(false); }}
-              className="p-4 bg-white text-brand-black border border-brand-black/5 rounded-2xl shadow-xl flex items-center gap-3 w-48 justify-end"
+            <MapPin className="w-4 h-4" />
+            <span className="text-xs sm:text-sm font-medium">{t.pickingLocationBanner}</span>
+            {pickedLocation && (
+              <button
+                onClick={() => {
+                  setIsPickingLocation(false);
+                  setShowAddPlace(true);
+                }}
+                className="px-3 py-1 bg-white text-brand-black rounded-full text-xs font-bold"
+              >
+                {t.confirmLocation}
+              </button>
+            )}
+            <button
+              onClick={() => {
+                setIsPickingLocation(false);
+                setShowAddPlace(true);
+              }}
+              className="hover:opacity-75"
             >
-              <span className="font-display font-medium text-xs tracking-wide">{t.arView}</span>
-              <Camera className="w-5 h-5" />
-            </button>
-            <button 
-              onClick={() => { user ? setShowAddPlace(true) : loginWithGoogle(); setIsMenuOpen(false); }}
-              className="p-4 bg-white text-brand-black border border-brand-black/5 rounded-2xl shadow-xl flex items-center gap-3 w-48 justify-end"
-            >
-              <span className="font-display font-medium text-xs tracking-wide">{t.addPlace}</span>
-              <Plus className="w-5 h-5" />
-            </button>
-            <button 
-              onClick={handleShowPersonalized}
-              className="p-4 bg-white text-brand-black border border-brand-black/5 rounded-2xl shadow-xl flex items-center gap-3 w-48 justify-end"
-            >
-              <span className="font-display font-medium text-xs tracking-wide">{t.personalized}</span>
-              <Sparkles className="w-5 h-5 text-brand-accent" />
-            </button>
-            <button 
-              onClick={() => { user ? setShowSettings(true) : loginWithGoogle(); setIsMenuOpen(false); }}
-              className="p-4 bg-brand-black text-brand-white rounded-2xl shadow-2xl flex items-center gap-3 w-48 justify-end"
-            >
-              <span className="font-display font-medium text-xs tracking-wide">Account</span>
-              {user ? (
-                <img src={user.photoURL || ''} alt="Profile" className="w-5 h-5 rounded-full" />
-              ) : (
-                <UserIcon className="w-5 h-5" />
-              )}
+              <X className="w-4 h-4" />
             </button>
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Map Container */}
-      <div className="absolute inset-0 z-0">
-        {location && (
-          <MapContainer 
-            center={location} 
-            zoom={15} 
-            zoomControl={false}
-            className="h-full w-full"
-            preferCanvas={true}
-            zoomAnimation={true}
-            markerZoomAnimation={true}
-          >
-            <TileLayer
-              attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-            />
-            <MapViewHandler center={location} selectedPlace={selectedPlace} onMoveEnd={handleMapMoveEnd} />
-            
-            {memoizedMarkers}
-
-            {/* Current Location Marker */}
-            {isValidCoords(location) && (
-              <Marker position={location} icon={L.divIcon({
-                className: 'current-location-marker',
-                html: `<div class="w-4 h-4 bg-brand-accent rounded-full border-2 border-white shadow-lg animate-pulse"></div>`
-              })} />
-            )}
-          </MapContainer>
-        )}
-      </div>
-
-      {/* Discovery Button */}
-      <div className="absolute bottom-10 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-4">
-        <AnimatePresence>
-          {showSearchButton && isValidCoords(mapCenter) && (
-            <motion.button
-              initial={{ opacity: 0, y: 20 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 20 }}
-              onClick={() => discoverPlaces(mapCenter)}
-              className="px-6 py-3 bg-brand-accent text-brand-white rounded-full shadow-xl flex items-center gap-2 hover:scale-105 transition-transform"
-            >
-              <MapIcon className="w-4 h-4" />
-              <span className="text-sm font-medium">{t.searchThisArea}</span>
-            </motion.button>
-          )}
-        </AnimatePresence>
-
-        <button
-          onClick={() => discoverPlaces()}
-          disabled={loading}
-          className={cn(
-            "px-12 py-6 bg-brand-black text-brand-white rounded-[2rem] flex items-center gap-4 transition-all hover:bg-brand-accent active:scale-95 shadow-2xl",
-            loading && "opacity-80 cursor-not-allowed"
-          )}
+      {/* Map */}
+      <div className={cn('absolute inset-0 z-0', isPickingLocation && 'cursor-crosshair')}>
+        <MapContainer
+          center={location}
+          zoom={15}
+          zoomControl={false}
+          className="h-full w-full"
+          preferCanvas={true}
         >
-          {loading ? (
-            <div className="w-4 h-4 border-2 border-brand-white/30 border-t-brand-white rounded-full animate-spin" />
-          ) : (
-            <Compass className="w-6 h-6" />
+          <TileLayer
+            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+          />
+          <MapController
+            flyTarget={flyTarget}
+            selectedPlace={selectedPlace}
+            isPickingLocation={isPickingLocation}
+            onMoveEnd={handleMapMoveEnd}
+            onPickLocation={(coords) => setPickedLocation(coords)}
+          />
+
+          {/* Subtle Search Radius Circle */}
+          {isValidCoords(lastSearchedCenter || location) && (
+            <Circle
+              center={(lastSearchedCenter || location)!}
+              radius={searchRadius * 1000}
+              pathOptions={{
+                color: '#e65100',
+                weight: 1,
+                dashArray: '6 6',
+                fillColor: '#e65100',
+                fillOpacity: 0.03,
+              }}
+            />
           )}
-          <span className="font-display font-semibold text-sm tracking-wide">
-            {loading ? t.loading : t.nearbyInspiration}
-          </span>
-        </button>
+
+          {renderedMarkers}
+
+          {isValidCoords(location) && <Marker position={location} icon={currentLocationIcon} />}
+          {pickedLocation && <Marker position={pickedLocation} icon={pickedLocationIcon} />}
+        </MapContainer>
       </div>
 
-      {/* Place Details Overlay */}
+      {/* Bottom Floating Discovery Controls */}
+      {!isPickingLocation && (
+        <div className="absolute bottom-8 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-3 pointer-events-none">
+          <AnimatePresence>
+            {showSearchButton && isValidCoords(mapCenter) && !loading && (
+              <motion.button
+                initial={{ opacity: 0, y: 16 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 16 }}
+                onClick={() => discoverPlaces(mapCenter)}
+                className="pointer-events-auto px-5 py-2.5 bg-brand-accent text-brand-white rounded-full shadow-xl flex items-center gap-2 hover:scale-105 transition-transform"
+              >
+                <MapIcon className="w-4 h-4" />
+                <span className="text-xs font-semibold">{t.searchThisArea}</span>
+              </motion.button>
+            )}
+          </AnimatePresence>
+
+          <div className="pointer-events-auto flex items-center gap-2">
+            <button
+              onClick={() => discoverPlaces(mapCenter || location)}
+              disabled={loading}
+              className={cn(
+                'px-8 py-4 bg-brand-black text-brand-white rounded-full flex items-center gap-3 transition-all hover:bg-brand-accent active:scale-95 shadow-2xl',
+                loading && 'opacity-80 cursor-not-allowed'
+              )}
+            >
+              {loading ? (
+                <div className="w-4 h-4 border-2 border-brand-white/30 border-t-brand-white rounded-full animate-spin" />
+              ) : (
+                <Compass className="w-5 h-5" />
+              )}
+              <span className="font-display font-semibold text-xs sm:text-sm tracking-wide">
+                {loading ? t.loading : `${t.nearbyInspiration} (${searchRadius}km)`}
+              </span>
+            </button>
+
+            {places.length > 0 && !loading && (
+              <button
+                onClick={() => discoverPlaces(mapCenter || location, true)}
+                title={t.refreshSearch}
+                className="p-2.5 text-brand-black/80 hover:text-brand-accent hover:rotate-90 transition-all drop-shadow-[0_1px_2px_rgba(255,255,255,0.95)]"
+              >
+                <RefreshCw className="w-5 h-5 stroke-[2]" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Places List Drawer */}
+      <AnimatePresence>
+        {showListDrawer && (
+          <PlacesListDrawer
+            places={filteredPlaces}
+            t={t}
+            referenceLocation={location}
+            distanceUnit={distanceUnit}
+            searchQuery={searchQuery}
+            onSearchQueryChange={setSearchQuery}
+            onSelectPlace={(p) => {
+              setSelectedPlaceId(p.id);
+              logActivity('view', p);
+            }}
+            onClose={() => setShowListDrawer(false)}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Place Details Sheet */}
       <AnimatePresence>
         {selectedPlace && (
-          <motion.div
-            initial={{ y: '100%' }}
-            animate={{ y: 0 }}
-            exit={{ y: '100%' }}
-            transition={{ type: 'spring', damping: 25, stiffness: 200 }}
-            className="absolute inset-x-0 bottom-0 z-50 bg-brand-white rounded-t-[2.5rem] shadow-[0_-20px_50px_rgba(0,0,0,0.15)] max-h-[85vh] overflow-y-auto border-t-2 border-brand-black/10"
-          >
-            <div className="sticky top-0 bg-brand-white/95 backdrop-blur-md p-8 flex justify-between items-center border-b border-brand-black/5 z-[60]">
-              <div className="flex items-center gap-5">
-                <div className="p-4 bg-brand-black text-brand-white rounded-2xl shadow-lg">
-                  {selectedPlace.category === 'cafe' && <Coffee className="w-6 h-6" />}
-                  {selectedPlace.category === 'architecture' && <Building2 className="w-6 h-6" />}
-                  {selectedPlace.category === 'shop' && <ShoppingBag className="w-6 h-6" />}
-                  {selectedPlace.category === 'gallery' && <Palette className="w-6 h-6" />}
-                  {selectedPlace.category === 'studio' && <PenTool className="w-6 h-6" />}
-                  {selectedPlace.category === 'park' && <Trees className="w-6 h-6" />}
-                  {selectedPlace.category === 'library' && <LibraryIcon className="w-6 h-6" />}
-                  {selectedPlace.category === 'hotel' && <Hotel className="w-6 h-6" />}
-                  {selectedPlace.category === 'restaurant' && <Utensils className="w-6 h-6" />}
-                  {selectedPlace.category === 'landmark' && <MapPin className="w-6 h-6" />}
-                </div>
-                <div>
-                  <h2 className="text-3xl font-display font-semibold tracking-tight">{selectedPlace.name}</h2>
-                  <p className="text-[10px] font-mono text-gray-400 uppercase tracking-[0.4em] font-bold">{t[selectedPlace.category]}</p>
-                </div>
-              </div>
-              <button 
-                onClick={() => setSelectedPlace(null)}
-                className="p-3 hover:bg-gray-100 rounded-full transition-colors"
-              >
-                <X className="w-6 h-6" />
-              </button>
-            </div>
-
-            <div className="p-8 space-y-8">
-              <div className="space-y-4">
-                {selectedPlace.auraScores ? (
-                  <AuraVisualization scores={selectedPlace.auraScores} name={selectedPlace.name} />
-                ) : (
-                  <div className="aspect-video w-full rounded-[2rem] overflow-hidden shadow-lg bg-brand-black flex flex-col items-center justify-center p-8 text-center relative">
-                    <div className="text-brand-white/10 text-6xl font-display mb-4 select-none">Aura</div>
-                    <p className="text-brand-white/60 text-sm font-medium uppercase tracking-widest mb-6">
-                      {selectedPlace.name}
-                    </p>
-                  </div>
-                )}
-                
-                <div className="flex justify-center">
-                  <a 
-                    href={`https://www.google.com/search?q=${encodeURIComponent(selectedPlace.name)}+${selectedPlace.address}+photography&tbm=isch`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="w-full py-5 bg-brand-black text-brand-white rounded-2xl font-display font-semibold text-xs tracking-widest hover:bg-brand-accent transition-all flex items-center justify-center gap-3 shadow-xl"
-                  >
-                    <Camera className="w-4 h-4" />
-                    SEARCH PHOTOGRAPHY
-                  </a>
-                </div>
-              </div>
-
-              {location && (
-                <div className="bg-white border border-brand-black/5 p-8 rounded-[2rem] flex items-center justify-center gap-12 shadow-sm">
-                  <div className="flex flex-col items-center gap-2">
-                    <Navigation className="w-5 h-5 text-brand-accent mb-1" />
-                    <span className="text-[9px] font-mono font-bold uppercase tracking-[0.2em] text-gray-400">DISTANCE</span>
-                    <span className="font-display text-lg font-semibold">{formatDistance(calculateDistance(location[0], location[1], selectedPlace.lat, selectedPlace.lng), 'km')}</span>
-                  </div>
-                  <div className="w-px h-12 bg-brand-black/5" />
-                  <div className="flex flex-col items-center gap-2">
-                    <Compass className="w-5 h-5 text-brand-accent mb-1" />
-                    <span className="text-[9px] font-mono font-bold uppercase tracking-[0.2em] text-gray-400">WALKING</span>
-                    <span className="font-display text-lg font-semibold">{formatDistance(calculateDistance(location[0], location[1], selectedPlace.lat, selectedPlace.lng), 'min')}</span>
-                  </div>
-                </div>
-              )}
-
-              <section className="flex items-center justify-between bg-white border border-brand-black/5 p-8 rounded-[2rem] shadow-sm">
-                <div className="flex items-center gap-10">
-                  <button 
-                    onClick={() => handleLike(selectedPlace.id)}
-                    className="flex items-center gap-3 group"
-                  >
-                    <Heart className={cn("w-7 h-7 transition-colors", selectedPlace.likesCount ? "text-brand-accent fill-current" : "text-gray-300 group-hover:text-brand-accent")} />
-                    <span className="font-display text-lg font-semibold">{selectedPlace.likesCount || 0}</span>
-                  </button>
-                  <div className="flex items-center gap-3">
-                    <MessageCircle className="w-7 h-7 text-gray-300" />
-                    <span className="font-display text-lg font-semibold">{comments.length}</span>
-                  </div>
-                </div>
-                {selectedPlace.creatorName && (
-                  <div className="flex items-center gap-3 text-[10px] font-mono uppercase tracking-[0.3em] text-gray-400">
-                    <span>BY</span>
-                    <span className="text-brand-black font-bold">{selectedPlace.creatorName}</span>
-                  </div>
-                )}
-              </section>
-
-              <section>
-                <h3 className="text-xs font-bold uppercase tracking-widest text-gray-400 mb-4 flex items-center gap-2">
-                  <Info className="w-4 h-4" /> {t.inspiration}
-                </h3>
-                <div className="markdown-body text-lg leading-relaxed text-gray-800">
-                  <Markdown>{selectedPlace.description}</Markdown>
-                </div>
-              </section>
-
-              <section className="bg-brand-black text-brand-white p-12 rounded-[2.5rem] shadow-2xl">
-                <h3 className="text-[10px] font-mono font-bold uppercase tracking-[0.5em] text-brand-white/30 mb-8 flex items-center gap-4">
-                  <Compass className="w-5 h-5" /> {t.artistNote}
-                </h3>
-                <p className="text-3xl font-display font-medium leading-tight tracking-tight opacity-95">
-                  "{selectedPlace.artistNote}"
-                </p>
-              </section>
-
-              {/* Comments Section */}
-              <section className="space-y-6">
-                <h3 className="text-xs font-bold uppercase tracking-widest text-gray-400 flex items-center gap-2">
-                  <MessageCircle className="w-4 h-4" /> {t.comments}
-                </h3>
-                
-                {user ? (
-                  <form onSubmit={handleComment} className="flex gap-3">
-                    <input
-                      value={newComment}
-                      onChange={(e) => setNewComment(e.target.value)}
-                      placeholder="Add a comment..."
-                      className="flex-1 p-4 bg-gray-50 rounded-2xl border border-transparent focus:border-brand-black outline-none transition-all text-sm"
-                    />
-                    <button 
-                      type="submit"
-                      className="px-6 bg-brand-black text-brand-white rounded-2xl font-medium text-sm"
-                    >
-                      {t.submit}
-                    </button>
-                  </form>
-                ) : (
-                  <button 
-                    onClick={loginWithGoogle}
-                    className="w-full p-4 bg-gray-50 rounded-2xl text-gray-400 text-sm italic"
-                  >
-                    Login to join the conversation...
-                  </button>
-                )}
-
-                <div className="space-y-4">
-                  {comments.map((comment) => (
-                    <div key={comment.id} className="flex gap-3 p-4 bg-gray-50/50 rounded-2xl">
-                      <img src={comment.userPhoto} alt={comment.userName} className="w-8 h-8 rounded-full" />
-                      <div>
-                        <div className="flex items-center gap-2 mb-1">
-                          <span className="text-xs font-bold">{comment.userName}</span>
-                          <span className="text-[10px] text-gray-400">
-                            {comment.createdAt?.toDate().toLocaleDateString()}
-                          </span>
-                        </div>
-                        <p className="text-sm text-gray-700">{comment.text}</p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </section>
-
-              <section className="space-y-4">
-                <div className="flex items-center gap-3 text-gray-600">
-                  <MapIcon className="w-5 h-5" />
-                  <span className="text-sm">{selectedPlace.address}</span>
-                </div>
-                <div className="flex flex-col gap-3">
-                  {selectedPlace.naverMapUrl && (
-                    <a 
-                      href={selectedPlace.naverMapUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex-1 py-4 bg-[#03C75A] text-white rounded-2xl flex items-center justify-center gap-2 font-bold hover:opacity-90 transition-opacity shadow-lg shadow-[#03C75A]/20"
-                    >
-                      <MapIcon className="w-5 h-5" />
-                      {t.naverMap}
-                    </a>
-                  )}
-                  {selectedPlace.kakaoMapUrl && (
-                    <a 
-                      href={selectedPlace.kakaoMapUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex-1 py-4 bg-[#FEE500] text-[#3C1E1E] rounded-2xl flex items-center justify-center gap-2 font-bold hover:opacity-90 transition-opacity shadow-lg shadow-[#FEE500]/20"
-                    >
-                      <MapIcon className="w-5 h-5" />
-                      {t.kakaoMap}
-                    </a>
-                  )}
-                  <a 
-                    href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(selectedPlace.name)}+${selectedPlace.lat},${selectedPlace.lng}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex-1 py-4 bg-brand-accent text-brand-white rounded-2xl flex items-center justify-center gap-2 font-medium hover:opacity-90 transition-opacity shadow-lg shadow-brand-accent/20"
-                  >
-                    <Navigation className="w-5 h-5" />
-                    Google Maps
-                  </a>
-                </div>
-              </section>
-
-              {selectedPlace.sources.length > 0 && (
-                <section>
-                  <h3 className="text-xs font-bold uppercase tracking-widest text-gray-400 mb-4">Sources</h3>
-                  <div className="flex flex-wrap gap-2">
-                    {selectedPlace.sources.map((source, i) => (
-                      <a 
-                        key={i} 
-                        href={source} 
-                        target="_blank" 
-                        rel="noopener noreferrer"
-                        className="text-xs text-brand-accent hover:underline truncate max-w-[200px]"
-                      >
-                        {new URL(source).hostname}
-                      </a>
-                    ))}
-                  </div>
-                </section>
-              )}
-            </div>
-          </motion.div>
+          <PlaceDetailSheet
+            place={selectedPlace}
+            t={t}
+            location={location}
+            user={user}
+            likedByMe={likedIds.has(selectedPlace.id)}
+            comments={comments}
+            newComment={newComment}
+            onNewCommentChange={setNewComment}
+            onSubmitComment={handleComment}
+            onLike={handleLike}
+            onLogin={loginWithGoogle}
+            onClose={() => setSelectedPlaceId(null)}
+          />
         )}
       </AnimatePresence>
 
-      {/* Settings Modal */}
+      {/* Settings Drawer (Accessible with or without login!) */}
       <AnimatePresence>
         {showSettings && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[100] bg-brand-black/60 backdrop-blur-sm flex items-center justify-end"
-          >
-            <motion.div
-              initial={{ x: '100%' }}
-              animate={{ x: 0 }}
-              exit={{ x: '100%' }}
-              transition={{ type: 'spring', damping: 25, stiffness: 200 }}
-              className="bg-brand-white w-full max-w-md h-full shadow-2xl border-l border-brand-black/10 overflow-y-auto custom-scrollbar"
-            >
-              <div className="p-12 space-y-12">
-                <div className="flex justify-between items-center">
-                  <h2 className="text-4xl font-display font-semibold tracking-tight">{t.settings}</h2>
-                  <button 
-                    onClick={() => setShowSettings(false)}
-                    className="p-3 hover:bg-gray-100 rounded-full transition-all"
-                  >
-                    <X className="w-6 h-6" />
-                  </button>
-                </div>
-
-                <div className="space-y-10">
-                  <div>
-                    <label className="text-[10px] font-mono font-bold uppercase tracking-[0.4em] text-gray-400 mb-6 block">
-                      {t.language}
-                    </label>
-                    <div className="space-y-3">
-                      {(['ko', 'en', 'ja'] as Language[]).map((l) => (
-                        <button
-                          key={l}
-                          onClick={() => handleLanguageSelect(l)}
-                          className={cn(
-                            "w-full py-6 px-8 bg-white border rounded-3xl transition-all text-left flex items-center justify-between group",
-                            lang === l 
-                              ? "bg-brand-black text-brand-white border-brand-black shadow-xl" 
-                              : "bg-white border-brand-black/5 text-gray-500 hover:border-brand-black/20 shadow-sm"
-                          )}
-                        >
-                          <span className="font-display font-medium text-sm uppercase tracking-widest">
-                            {l === 'ko' ? '한국어' : l === 'en' ? 'English' : '日本語'}
-                          </span>
-                          {lang === l && <Globe className="w-4 h-4" />}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="text-[10px] font-mono font-bold uppercase tracking-[0.4em] text-gray-400 mb-6 block">
-                      {t.searchRadius}
-                    </label>
-                    <div className="bg-white p-8 rounded-3xl border border-brand-black/5 shadow-sm space-y-8">
-                      <input
-                        type="range"
-                        min="0.5"
-                        max="10"
-                        step="0.5"
-                        value={searchRadius}
-                        onChange={(e) => setSearchRadius(parseFloat(e.target.value))}
-                        className="w-full h-1 bg-brand-black/10 appearance-none cursor-pointer accent-brand-black"
-                      />
-                      <div className="flex justify-between font-mono text-[10px] font-bold text-gray-400 tracking-widest">
-                        <span>0.5KM</span>
-                        <span className="text-brand-black text-sm">{searchRadius}KM</span>
-                        <span>10KM</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="text-[10px] font-mono font-bold uppercase tracking-[0.4em] text-gray-400 mb-6 block">
-                      {t.distanceUnit}
-                    </label>
-                    <div className="grid grid-cols-2 gap-4">
-                      <button
-                        onClick={() => setDistanceUnit('km')}
-                        className={cn(
-                          "py-6 bg-white border rounded-3xl transition-all font-display font-medium text-xs uppercase tracking-widest shadow-sm",
-                          distanceUnit === 'km' 
-                            ? "bg-brand-black text-brand-white border-brand-black shadow-xl" 
-                            : "bg-white border-brand-black/5 text-gray-500 hover:border-brand-black/20"
-                        )}
-                      >
-                        {t.km}
-                      </button>
-                      <button
-                        onClick={() => setDistanceUnit('min')}
-                        className={cn(
-                          "py-6 bg-white border rounded-3xl transition-all font-display font-medium text-xs uppercase tracking-widest shadow-sm",
-                          distanceUnit === 'min' 
-                            ? "bg-brand-black text-brand-white border-brand-black shadow-xl" 
-                            : "bg-white border-brand-black/5 text-gray-500 hover:border-brand-black/20"
-                        )}
-                      >
-                        {t.walkingMinutes}
-                      </button>
-                    </div>
-                  </div>
-
-                  {user && (
-                    <button 
-                      onClick={() => logout()}
-                      className="w-full py-6 bg-white border border-red-100 text-red-500 rounded-3xl font-display font-semibold text-xs uppercase tracking-[0.3em] hover:bg-red-50 transition-colors shadow-sm"
-                    >
-                      {t.logout}
-                    </button>
-                  )}
-                </div>
-
-                <button
-                  onClick={() => setShowSettings(false)}
-                  className="w-full mt-12 py-6 bg-brand-black text-brand-white rounded-3xl font-display font-bold text-sm uppercase tracking-[0.4em] hover:bg-brand-accent transition-all shadow-2xl"
-                >
-                  DONE
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
+          <SettingsDrawer
+            t={t}
+            lang={lang}
+            onSelectLanguage={handleLanguageSelect}
+            searchRadius={searchRadius}
+            onChangeSearchRadius={handleRadiusChange}
+            distanceUnit={distanceUnit}
+            onChangeDistanceUnit={handleDistanceUnitChange}
+            user={user}
+            onLogin={loginWithGoogle}
+            onLogout={logout}
+            onClose={() => setShowSettings(false)}
+          />
         )}
       </AnimatePresence>
 
       {/* AR Viewfinder */}
       <AnimatePresence>
         {showAR && location && (
-          <ARViewfinder 
-            places={places} 
-            userLocation={location} 
+          <ARViewfinder
+            places={filteredPlaces}
+            userLocation={location}
             distanceUnit={distanceUnit}
             onClose={() => setShowAR(false)}
             onSelectPlace={(p) => {
-              setSelectedPlace(p);
+              setSelectedPlaceId(p.id);
               setShowAR(false);
             }}
           />
@@ -1056,11 +1065,17 @@ export default function App() {
       {/* Add Place Modal */}
       <AnimatePresence>
         {showAddPlace && location && (
-          <AddPlaceModal 
-            t={t} 
-            onClose={() => setShowAddPlace(false)} 
+          <AddPlaceModal
+            t={t}
+            onClose={() => setShowAddPlace(false)}
             onSubmit={handleAddPlace}
-            location={location}
+            gpsLocation={location}
+            mapCenter={mapCenter}
+            pickedLocation={pickedLocation}
+            onRequestPickOnMap={() => {
+              setShowAddPlace(false);
+              setIsPickingLocation(true);
+            }}
           />
         )}
       </AnimatePresence>
@@ -1073,59 +1088,67 @@ export default function App() {
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-brand-white w-full max-w-lg p-12 border border-brand-black/5 rounded-[3rem] relative overflow-hidden max-h-[90vh] overflow-y-auto custom-scrollbar shadow-2xl"
+              className="bg-brand-white w-full max-w-lg p-8 sm:p-10 border border-brand-black/5 rounded-[2.5rem] relative overflow-hidden max-h-[88vh] overflow-y-auto custom-scrollbar shadow-2xl"
             >
               <div className="absolute top-0 left-0 w-full h-1.5 bg-brand-accent" />
-              
-              <div className="flex justify-between items-center mb-12">
-                <div className="flex items-center gap-5">
-                  <Sparkles className="w-8 h-8 text-brand-accent" />
-                  <h2 className="text-3xl font-display font-semibold tracking-tight">{t.personalized}</h2>
+
+              <div className="flex justify-between items-center mb-8">
+                <div className="flex items-center gap-3.5">
+                  <Sparkles className="w-6 h-6 text-brand-accent" />
+                  <h2 className="text-2xl font-display font-semibold tracking-tight">
+                    {t.personalized}
+                  </h2>
                 </div>
-                <button onClick={() => setShowPersonalized(false)} className="p-3 hover:bg-gray-100 rounded-full">
-                  <X className="w-6 h-6" />
+                <button
+                  onClick={() => setShowPersonalized(false)}
+                  className="p-2.5 hover:bg-gray-100 rounded-full"
+                >
+                  <X className="w-5 h-5" />
                 </button>
               </div>
 
-              <div className="space-y-10">
-                {personaLoading ? (
-                  <div className="py-20 flex flex-col items-center gap-8">
-                    <div className="w-10 h-10 border-2 border-brand-accent border-t-transparent rounded-full animate-spin" />
-                    <p className="text-[10px] font-mono uppercase tracking-[0.5em] text-gray-400 animate-pulse">Synthesizing design aura...</p>
-                  </div>
-                ) : (
-                  <div className="space-y-10">
-                    <div className="bg-white border border-brand-black/5 p-10 rounded-[2rem] shadow-sm">
-                      <div className="markdown-body text-xl leading-relaxed text-gray-800 font-display font-medium italic">
-                        <Markdown>{persona}</Markdown>
-                      </div>
+              {personaLoading ? (
+                <div className="py-16 flex flex-col items-center gap-6">
+                  <div className="w-9 h-9 border-2 border-brand-accent border-t-transparent rounded-full animate-spin" />
+                  <p className="text-[10px] font-mono uppercase tracking-[0.4em] text-gray-400 animate-pulse">
+                    Synthesizing design aura...
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-6">
+                  <div className="bg-white border border-brand-black/5 p-6 sm:p-8 rounded-3xl shadow-sm">
+                    <div className="markdown-body text-base leading-relaxed text-gray-800">
+                      <Markdown>{persona}</Markdown>
                     </div>
-                    <button 
-                      onClick={() => setShowPersonalized(false)}
-                      className="w-full py-6 bg-brand-black text-brand-white rounded-3xl font-display font-bold text-sm uppercase tracking-[0.4em] hover:bg-brand-accent transition-all shadow-xl"
-                    >
-                      DISMISS
-                    </button>
                   </div>
-                )}
-              </div>
+                  <button
+                    onClick={() => setShowPersonalized(false)}
+                    className="w-full py-4 bg-brand-black text-brand-white rounded-2xl font-display font-bold text-xs uppercase tracking-[0.3em] hover:bg-brand-accent transition-all shadow-lg"
+                  >
+                    DISMISS
+                  </button>
+                </div>
+              )}
             </motion.div>
           </div>
         )}
       </AnimatePresence>
 
-      {/* Error Toast */}
+      {/* Toast Notification */}
       <AnimatePresence>
-        {error && (
+        {toast && (
           <motion.div
-            initial={{ opacity: 0, y: 50 }}
+            initial={{ opacity: 0, y: 40 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 50 }}
-            className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[110] bg-red-500 text-white px-6 py-3 rounded-full shadow-lg flex items-center gap-2"
+            exit={{ opacity: 0, y: 40 }}
+            className={cn(
+              'fixed bottom-28 left-1/2 -translate-x-1/2 z-[130] px-5 py-3 rounded-2xl shadow-xl flex items-center gap-2.5 max-w-[90vw] sm:max-w-lg text-white',
+              toast.type === 'error' ? 'bg-red-600' : 'bg-brand-black'
+            )}
           >
-            <Info className="w-4 h-4" />
-            <span className="text-sm font-medium">{error}</span>
-            <button onClick={() => setError(null)} className="ml-2 hover:opacity-70">
+            <Info className="w-4 h-4 shrink-0" />
+            <span className="text-xs sm:text-sm font-medium">{toast.message}</span>
+            <button onClick={() => setToast(null)} className="ml-1 hover:opacity-70 shrink-0">
               <X className="w-4 h-4" />
             </button>
           </motion.div>
