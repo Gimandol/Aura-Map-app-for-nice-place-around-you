@@ -2,6 +2,21 @@
 
 내 주변의 감각적인 공간(카페, 건축물, 갤러리, 독립서점·편집숍, 공원, 도서관 등)을 탐색하고 기록하는 **지도 기반 큐레이션 웹 앱**입니다.
 
+## 화면 미리보기
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/screenshots/map-view.png" alt="Aura 메인 지도 및 탐색 화면" width="320" /><br />
+      <sub><b>메인 지도 & 카테고리 필터 탐색</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/screenshots/place-detail.png" alt="Aura 장소 상세 시트 및 Aura 레이더 차트" width="320" /><br />
+      <sub><b>실제 공간 대표 사진 & Aura 레이더 차트</b></sub>
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## 주요 기능
