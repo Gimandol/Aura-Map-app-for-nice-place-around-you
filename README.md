@@ -163,6 +163,8 @@ npm run preview
 
 ## 開発背景・ワークフロー
 
+本プロジェクトは、AI 支援開発ツール（Google AI Studio / Antigravity）を活用して迅速にプロトタイピングし、実環境でのデバッグ・設計見直し・ブラウザ E2E 検証を主導的に反復して構築しました。
+
 - **初期プロトタイピング（Google AI Studio）**: 周辺の感性豊かな空間を探索するコアコンセプトと、React + Leaflet + Firebase の基本構成を素早く検証しました。
 - **高機能化・検証（Antigravity）**: 実使用時に判明したパフォーマンス・安定性・UX の課題を中心に、リファクタリングとブラウザベースの E2E テストを実施しました。
   - **API クォータ・コスト対策**: 無料ティアキーでのグラウンディング `429` 制限を特定し、OpenStreetMap Overpass + Wikipedia マルチソース連携のハイブリッドパイプラインへ移行
@@ -323,6 +325,8 @@ npm run preview
 ---
 
 ## Development Background &amp; Workflow
+
+Built through AI-assisted development (Google AI Studio / Antigravity) for rapid prototyping, followed by human-led debugging, architectural refinement, and browser E2E verification.
 
 - **Initial Prototyping (Google AI Studio)**: Rapidly validated the core idea of discovering inspiring spaces nearby with an initial React + Leaflet + Firebase setup.
 - **Refinement &amp; Verification (Antigravity)**: Iterated through real-world performance, reliability, and UX issues using refactoring and browser E2E testing:
@@ -485,6 +489,8 @@ npm run preview
 ---
 
 ## 개발 배경 및 워크플로우
+
+본 프로젝트는 AI 협업 개발 도구(Google AI Studio / Antigravity)를 활용해 빠르게 프로토타이핑한 뒤, 실사용 환경에서의 디버깅·아키텍처 개선·브라우저 E2E 검증을 주도적으로 반복해 완성했습니다.
 
 - **초기 프로토타이핑 (Google AI Studio)**: 주변의 감각적인 공간을 탐색하는 핵심 아이디어와 기본 React + Leaflet + Firebase 구조를 빠르게 검증했습니다.
 - **고도화 및 검증 (Antigravity)**: 실제 사용 과정에서 드러난 성능·안정성·UX 문제를 중심으로 리팩토링과 브라우저 E2E 테스트를 진행했습니다.
