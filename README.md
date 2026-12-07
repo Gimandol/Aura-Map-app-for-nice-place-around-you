@@ -101,7 +101,11 @@ npm install
 
 ### 2. Gemini API キーの設定（いずれかを選択）
 
-1. **環境変数ファイルを使用**: プロジェクトルートに `.env.local` を作成し、[Google AI Studio](https://aistudio.google.com/apikey) で取得したキーを設定します（`VITE_GEMINI_API_KEY` にも対応しています。`.env.example` を参照してください）。
+1. **環境変数ファイルを使用**: `.env.example`（実際のキーを含まない変数名テンプレート）をコピーしてプロジェクトルートに `.env.local`（または `.env`）を作成し、[Google AI Studio](https://aistudio.google.com/apikey) で取得したキーを設定します（`VITE_GEMINI_API_KEY` にも対応しています。`.env*` ファイルは `.gitignore` により除外されます）。
+
+   ```bash
+   cp .env.example .env.local
+   ```
 
    ```env
    GEMINI_API_KEY="<YOUR_GEMINI_API_KEY>"
@@ -126,6 +130,13 @@ npm run lint
 npm run build
 npm run preview
 ```
+
+### 5. モバイル端末でのテスト
+
+- **同一 Wi-Fi からのアクセス**: `npm run dev` は `vite --port=3000 --host=0.0.0.0` で起動するため、同じネットワーク上のスマートフォンから `http://<PCのローカルIP>:3000` でアクセスできます。
+- **モバイル向けレスポンシブ UI**: モバイル幅では現在地ボタン＋メニューを備えたコンパクトヘッダー、横スクロール可能なカテゴリーチップ、768px 未満でスポット選択時に自動クローズする全画面 `PlacesListDrawer`、ボトムシート形式の `PlaceDetailSheet`、および `AddPlaceModal` での自動圧縮写真アップロード（最大 1000px・JPEG 0.78）に対応しています。
+- **GPS・カメラ・AR センサーの HTTPS 要件**: ローカル IP への平文 HTTP 接続では、ブラウザのセキュリティ制限により位置情報（`navigator.geolocation` はデフォルトのソウル座標 `37.5665, 126.978` へフォールバック）、背面カメラ（`getUserMedia`）、方位センサー（`deviceorientation`）が制限されます。カメラ・センサーが利用できない環境では、`ARViewfinder` は自動的に左右ドラッグによる 360° 探索モードへ切り替わります。
+- **実機機能（GPS / 背面カメラ AR / iOS センサー）の検証**: Cloudflare Tunnel や ngrok などの HTTPS トンネルまたは HTTPS デプロイ環境からアクセスし、iOS Safari では AR 画面内の **センサー有効化** ボタンから `DeviceOrientationEvent.requestPermission` を許可してください。トンネルやカスタムドメインで Google ログインを利用する場合は、Firebase Console → Authentication → Settings → Authorized domains に該当ドメインを追加してください。
 
 ---
 
@@ -264,7 +275,11 @@ npm install
 
 ### 2. Configure Gemini API Key (Choose One)
 
-1. **Via environment file**: Create a `.env.local` file in the project root with your key from [Google AI Studio](https://aistudio.google.com/apikey) (`VITE_GEMINI_API_KEY` is also supported; see `.env.example`).
+1. **Via environment file**: Copy `.env.example` (variable names only, no actual keys) to `.env.local` (or `.env`) in the project root and add your key from [Google AI Studio](https://aistudio.google.com/apikey) (`VITE_GEMINI_API_KEY` is also supported; `.env*` files are ignored by `.gitignore`).
+
+   ```bash
+   cp .env.example .env.local
+   ```
 
    ```env
    GEMINI_API_KEY="<YOUR_GEMINI_API_KEY>"
@@ -289,6 +304,13 @@ npm run lint
 npm run build
 npm run preview
 ```
+
+### 5. Testing on Mobile Devices
+
+- **LAN access**: `npm run dev` runs `vite --port=3000 --host=0.0.0.0`, so devices on the same Wi-Fi network can open `http://<YOUR_PC_LOCAL_IP>:3000`.
+- **Responsive mobile UX**: Mobile viewports switch to a compact header with recenter + menu drawer, horizontally scrollable category chips, a full-screen `PlacesListDrawer` (auto-closing on selection under 768px), a bottom-sheet `PlaceDetailSheet`, and mobile photo uploads with automatic Canvas compression (max 1000px, JPEG 0.78) in `AddPlaceModal`.
+- **HTTPS requirement for GPS, Camera &amp; AR sensors**: Over plain HTTP on a LAN IP, mobile browsers block or restrict `navigator.geolocation` (falling back to default Seoul coordinates `37.5665, 126.978`), rear camera (`getUserMedia`), and orientation sensors (`deviceorientation`). When camera or sensor access is unavailable, `ARViewfinder` automatically falls back to 360° horizontal drag exploration.
+- **Full mobile feature testing**: Use an HTTPS tunnel (e.g., Cloudflare Tunnel or ngrok) or an HTTPS deployment to test live GPS, rear-camera AR, and iOS orientation sensors (on iOS Safari, tap the sensor permission button in AR view to trigger `DeviceOrientationEvent.requestPermission`). If testing Firebase Google Sign-In over a tunnel or custom domain, add that domain under Firebase Console → Authentication → Settings → Authorized domains.
 
 ---
 
@@ -428,7 +450,11 @@ npm install
 
 ### 2. Gemini API 키 설정 (택 1)
 
-1. **환경변수 파일 사용**: 프로젝트 루트에 `.env.local` 파일을 만들고 [Google AI Studio](https://aistudio.google.com/apikey)에서 발급받은 키를 입력합니다(`VITE_GEMINI_API_KEY`도 지원하며 `.env.example`을 참고할 수 있습니다).
+1. **환경변수 파일 사용**: 실제 키 없이 변수명만 담긴 `.env.example`을 복사해 프로젝트 루트에 `.env.local`(또는 `.env`) 파일을 만들고 [Google AI Studio](https://aistudio.google.com/apikey)에서 발급받은 키를 입력합니다(`VITE_GEMINI_API_KEY`도 지원하며 `.env*` 파일은 `.gitignore`로 제외됩니다).
+
+   ```bash
+   cp .env.example .env.local
+   ```
 
    ```env
    GEMINI_API_KEY="<YOUR_GEMINI_API_KEY>"
@@ -453,6 +479,13 @@ npm run lint
 npm run build
 npm run preview
 ```
+
+### 5. 모바일 기기 테스트
+
+- **동일 Wi-Fi 로컬 네트워크 접속**: `npm run dev`는 `vite --port=3000 --host=0.0.0.0`으로 실행되므로 같은 Wi-Fi의 스마트폰 브라우저에서 `http://<PC_로컬_IP>:3000`으로 접속해 확인할 수 있습니다.
+- **모바일 반응형 UI**: 모바일 화면에서는 내 위치 버튼과 드롭다운 메뉴로 구성된 헤더, 가로 스크롤 카테고리 필터 칩, 768px 미만에서 장소 선택 시 자동 닫힘이 적용된 전체 화면 `PlacesListDrawer`, 하단 시트형 `PlaceDetailSheet`, `AddPlaceModal`의 Canvas 자동 압축 사진 업로드(최대 1000px·JPEG 0.78)를 사용할 수 있습니다.
+- **GPS·카메라·AR 센서 HTTPS 요구사항**: 로컬 IP의 일반 HTTP 접속에서는 모바일 브라우저 보안 정책으로 인해 위치 정보(`navigator.geolocation` 실패 시 기본 서울 좌표 `37.5665, 126.978`로 폴백), 후면 카메라(`getUserMedia`), 방향 센서(`deviceorientation`)가 제한됩니다. 카메라·센서를 사용할 수 없는 환경에서는 `ARViewfinder`가 좌우 드래그 기반 360° 방향 탐색 모드로 자동 전환됩니다.
+- **실기기 전체 기능 검증**: 실시간 GPS, 후면 카메라 AR, iOS 방향 센서를 테스트하려면 Cloudflare Tunnel·ngrok 등 HTTPS 터널이나 HTTPS 배포 환경에서 접속하세요(iOS Safari에서는 AR 화면 내 **센서 활성화** 버튼을 눌러 `DeviceOrientationEvent.requestPermission`을 허용해야 합니다). 터널이나 커스텀 도메인에서 Google 로그인을 테스트할 때는 Firebase Console → Authentication → Settings → Authorized domains에 해당 도메인을 등록해야 합니다.
 
 ---
 

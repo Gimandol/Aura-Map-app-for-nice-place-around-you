@@ -18,7 +18,6 @@ import {
   Navigation,
   Camera,
   Plus,
-  User as UserIcon,
   Sparkles,
   Menu,
   ListFilter,
