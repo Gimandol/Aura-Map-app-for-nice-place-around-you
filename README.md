@@ -167,6 +167,7 @@ npm run preview
 ├── firestore.rules                   # Firestore セキュリティルール（10カテゴリー検証）
 ├── vite.config.ts                    # Vite 設定（manualChunks による6チャンク分割）
 ├── .env.example                      # 環境変数テンプレート
+├── LICENSE                           # MIT ライセンス
 └── DEVLOG.md                         # 改善履歴およびトラブルシューティング記録
 ```
 
@@ -341,6 +342,7 @@ npm run preview
 ├── firestore.rules                   # Firestore security rules (10-category validation)
 ├── vite.config.ts                    # Vite build config (6 manual chunks under 500kB)
 ├── .env.example                      # Environment variable template
+├── LICENSE                           # MIT License
 └── DEVLOG.md                         # Iteration log and troubleshooting notes
 ```
 
@@ -516,6 +518,7 @@ npm run preview
 ├── firestore.rules                   # Firestore 보안 규칙 (10개 카테고리 검증)
 ├── vite.config.ts                    # Vite 설정 (manualChunks 6개 청크 분리)
 ├── .env.example                      # 환경변수 예시 파일
+├── LICENSE                           # MIT 라이선스
 └── DEVLOG.md                         # 개선 내역 및 트러블슈팅(시행착오) 기록
 ```
 

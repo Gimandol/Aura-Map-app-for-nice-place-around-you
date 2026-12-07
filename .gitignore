@@ -1,8 +1,18 @@
+# Dependencies & Build
 node_modules/
 build/
 dist/
 coverage/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# OS & Logs
 .DS_Store
+Thumbs.db
 *.log
+
+# Environment Variables
 .env*
 !.env.example
